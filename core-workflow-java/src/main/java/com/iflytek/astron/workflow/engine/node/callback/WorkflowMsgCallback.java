@@ -35,6 +35,11 @@ public class WorkflowMsgCallback implements StreamCallback {
     private final CompletableFuture<Void> consumerStopped = new CompletableFuture<>();
     private final Future<?> consumerTask;
     private final ThreadLocal<BooleanSupplier> producerGuard = new ThreadLocal<>();
+    private volatile BooleanSupplier deliveryGuard = () -> true;
+
+    public void setDeliveryGuard(BooleanSupplier guard) {
+        deliveryGuard = guard;
+    }
 
     private WorkflowMsgCallback() {
         chatCallBacks = null;
@@ -247,13 +252,13 @@ public class WorkflowMsgCallback implements StreamCallback {
         consumerRunning.set(true);
         try {
             while (!aborted.get() && (!finishing.get() || !streamQueue.isEmpty())) {
-                if (!clientCallback.isActive()) {
+                if (!clientCallback.isActive() || !deliveryGuard.getAsBoolean()) {
                     aborted.set(true);
                     streamQueue.clear();
                     return;
                 }
                 LLMGenerate response = streamQueue.poll(100, TimeUnit.MILLISECONDS);
-                if (response != null) {
+                if (response != null && deliveryGuard.getAsBoolean()) {
                     clientCallback.callback("stream", response);
                 }
             }

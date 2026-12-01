@@ -8,6 +8,7 @@ import com.iflytek.astron.workflow.engine.constants.NodeExecStatusEnum;
 import com.iflytek.astron.workflow.engine.constants.NodeTypeEnum;
 import com.iflytek.astron.workflow.engine.domain.NodeRunResult;
 import com.iflytek.astron.workflow.engine.domain.NodeState;
+import com.iflytek.astron.workflow.engine.execution.WorkflowCheckpointException;
 import com.iflytek.astron.workflow.engine.domain.chain.Node;
 import com.iflytek.astron.workflow.engine.domain.chain.RetryConfig;
 import com.iflytek.astron.workflow.engine.node.callback.WorkflowMsgCallback;
@@ -34,7 +35,8 @@ public abstract class AbstractNodeExecutor implements NodeExecutor {
         Node node = nodeState.node();
 
         // 执行次数
-        int executeTime = node.getExecutedCount().addAndGet(1);
+        int executeTime = nodeState.execution() == null ? node.getExecutedCount().incrementAndGet()
+                : nodeState.execution().nextAttemptNumber();
         RetryConfig retryConfig = node.getData().getRetryConfig();
         if (retryConfig == null) {
             // 没有重试相关配置，直接执行（无超时控制）
@@ -69,7 +71,8 @@ public abstract class AbstractNodeExecutor implements NodeExecutor {
             if (nodeState.execution() != null && !nodeState.execution().isActive()) {
                 return res;
             }
-            executeTime = node.getExecutedCount().addAndGet(1);
+            executeTime = nodeState.execution() == null ? node.getExecutedCount().incrementAndGet()
+                    : nodeState.execution().nextAttemptNumber();
         }
     }
 
@@ -166,6 +169,8 @@ public abstract class AbstractNodeExecutor implements NodeExecutor {
                 errorResponse(nodeStage, executeRes);
             }
             return executeRes;
+        } catch (WorkflowCheckpointException persistence) {
+            throw persistence;
         } catch (NodeCustomException e) {
             log.error("NodeCustomException executing node {}: {}", nodeId, e.getMessage(), e);
             NodeRunResult result = new NodeRunResult();

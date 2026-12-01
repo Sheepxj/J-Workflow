@@ -1,0 +1,11 @@
+spring:
+  datasource:
+    url: ${WORKFLOW_JAVA_JDBC_URL}
+    username: ${WORKFLOW_JAVA_JDBC_USERNAME}
+    password: ${WORKFLOW_JAVA_JDBC_PASSWORD:}
+
+workflow:
+  control-flow:
+    store: jdbc
+    initialize-schema: ${WORKFLOW_INITIALIZE_CHECKPOINT_SCHEMA:false}
+    lease-duration-ms: ${WORKFLOW_LEASE_DURATION_MS:15000}

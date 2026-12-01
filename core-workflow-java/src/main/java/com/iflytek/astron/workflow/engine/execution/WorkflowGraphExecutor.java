@@ -1,5 +1,6 @@
 package com.iflytek.astron.workflow.engine.execution;
 
+import com.alibaba.fastjson2.JSON;
 import com.iflytek.astron.workflow.engine.VariablePool;
 import com.iflytek.astron.workflow.engine.constants.NodeExecStatusEnum;
 import com.iflytek.astron.workflow.engine.constants.NodeTypeEnum;
@@ -17,16 +18,23 @@ import org.springframework.stereotype.Component;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -46,23 +54,38 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
     private final Clock clock;
     // 节点执行线程池：tick 线程负责调度，节点实际跑在这里
     private final ExecutorService workers;
+    private final String ownerId = UUID.randomUUID().toString();
+    private final Set<WorkflowGraphRun> ownedRuns = ConcurrentHashMap.newKeySet();
+    private final ScheduledExecutorService heartbeats = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().daemon(true).name("workflow-lease").factory());
+    private final long leaseDuration;
 
     @Autowired
     public WorkflowGraphExecutor(NodeExecutionBridge bridge,
                                  @Value("${workflow.control-flow.max-node-activations:100}") int maxNodeActivations,
                                  @Value("${workflow.control-flow.max-total-activations:10000}") int maxTotalActivations,
-                                 @Value("${workflow.control-flow.max-duration-ms:300000}") long maxDurationMs) {
+                                 @Value("${workflow.control-flow.max-duration-ms:300000}") long maxDurationMs,
+                                 @Value("${workflow.control-flow.lease-duration-ms:15000}") long leaseDuration) {
         this(bridge, new WorkflowExecutionLimits(maxNodeActivations, maxTotalActivations, maxDurationMs), Clock.systemUTC(),
                 new ThreadPoolExecutor(4, 8, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256),
-                        Thread.ofPlatform().daemon(true).name("workflow-node-", 0).factory(), new ThreadPoolExecutor.AbortPolicy()));
+                        Thread.ofPlatform().daemon(true).name("workflow-node-", 0).factory(), new ThreadPoolExecutor.AbortPolicy()), leaseDuration);
     }
 
     public WorkflowGraphExecutor(NodeExecutionBridge bridge, WorkflowExecutionLimits defaults, Clock clock, ExecutorService workers) {
+        this(bridge, defaults, clock, workers, 15000);
+    }
+
+    public WorkflowGraphExecutor(NodeExecutionBridge bridge, WorkflowExecutionLimits defaults, Clock clock, ExecutorService workers, long leaseDuration) {
+        if (leaseDuration < 200) {
+            throw new IllegalArgumentException("Lease duration must be at least 200 ms");
+        }
         this.bridge = bridge;
         this.compiler = new WorkflowGraphCompiler(bridge);
         this.defaults = defaults;
         this.clock = clock;
         this.workers = workers;
+        this.leaseDuration = leaseDuration;
+        heartbeats.scheduleWithFixedDelay(() -> ownedRuns.forEach(WorkflowGraphRun::heartbeat), 50, 50, TimeUnit.MILLISECONDS);
     }
 
     // 仅编译/校验图，不启动运行；结果可缓存后重复 start
@@ -75,12 +98,22 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
         return start(prepare(definition), inputs, callback, limits);
     }
 
+    public WorkflowGraphRun start(WorkflowDSL definition, Map<String, Object> inputs, WorkflowMsgCallback callback,
+                                  WorkflowExecutionLimits limits, Set<String> breakpoints) {
+        return start(prepare(definition), inputs, callback, limits, breakpoints);
+    }
+
     /**
      * 创建一个 run：准备初始变量（START 节点的入参）、确定 chatId、计算截止时间。
      * 只建状态，不推进。
      */
     public WorkflowGraphRun start(WorkflowGraph graph, Map<String, Object> inputs, WorkflowMsgCallback callback,
                                   WorkflowExecutionLimits limits) {
+        return start(graph, inputs, callback, limits, Set.of());
+    }
+
+    public WorkflowGraphRun start(WorkflowGraph graph, Map<String, Object> inputs, WorkflowMsgCallback callback,
+                                  WorkflowExecutionLimits limits, Set<String> breakpoints) {
         WorkflowExecutionLimits selected = limits == null ? defaults : limits;
         String runId = UUID.randomUUID().toString();
         // 图未指定会话时，用 runId 兜底，保证历史能落在一个独立会话里
@@ -97,7 +130,89 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
             deadline = Long.MAX_VALUE;
         }
         context.setExecutionDeadline(deadline, clock);
-        return new WorkflowGraphRun(graph, context, selected, startedAt, deadline);
+        return new WorkflowGraphRun(graph, context, selected, startedAt, deadline, breakpoints);
+    }
+
+    public WorkflowGraphRun start(WorkflowGraph graph, Map<String, Object> inputs, WorkflowMsgCallback callback,
+                                  WorkflowExecutionLimits limits, Set<String> breakpoints, WorkflowCheckpointStore store) {
+        return start(graph, inputs, callback, limits, breakpoints, store, null);
+    }
+
+    public WorkflowGraphRun start(WorkflowGraph graph, Map<String, Object> inputs, WorkflowMsgCallback callback,
+                                  WorkflowExecutionLimits limits, Set<String> breakpoints, WorkflowCheckpointStore store,
+                                  WorkflowRecovery.Options recovery) {
+        return start(graph, inputs, callback, limits, breakpoints, store, recovery, false);
+    }
+
+    public WorkflowGraphRun start(WorkflowGraph graph, Map<String, Object> inputs, WorkflowMsgCallback callback,
+                                  WorkflowExecutionLimits limits, Set<String> breakpoints, WorkflowCheckpointStore store,
+                                  WorkflowRecovery.Options recovery, boolean parallel) {
+        WorkflowGraphRun run = start(graph, inputs, callback, limits, breakpoints);
+        if (parallel) {
+            run.enableParallel();
+        }
+        run.recoveryOptions(recovery);
+        if (store != null) {
+            run.configureOwner(ownerId, clock, leaseDuration);
+            run.attach(store, true);
+            ownedRuns.add(run);
+        }
+        return run;
+    }
+
+    public WorkflowGraphRun restore(WorkflowCheckpoint saved, WorkflowMsgCallback callback, WorkflowCheckpointStore store) {
+        WorkflowCheckpointCodec.validate(saved);
+        if (saved.status() != WorkflowGraphRun.Status.PAUSED && saved.status() != WorkflowGraphRun.Status.RECOVERY_REQUIRED && !saved.status().terminal()) {
+            throw new WorkflowCheckpointException(ErrorCode.WORKFLOW_RECOVERY_NOT_SUPPORTED,
+                    "Only confirmed PAUSED or terminal checkpoints can be restored; active calls require P5 recovery");
+        }
+        return load(saved, callback, store, false);
+    }
+
+    public WorkflowGraphRun observe(WorkflowCheckpoint saved, WorkflowMsgCallback callback, WorkflowCheckpointStore store) {
+        return load(saved, callback, store, true);
+    }
+
+    public WorkflowGraphRun recover(String runId, WorkflowMsgCallback callback, WorkflowCheckpointStore store) {
+        if (!store.supportsOwnership()) {
+            throw new WorkflowCheckpointException(ErrorCode.WORKFLOW_RECOVERY_NOT_SUPPORTED, "Active recovery requires an ownership-capable store");
+        }
+        WorkflowLease.Owned owned = store.acquire(runId, ownerId, clock.millis(), leaseDuration);
+        try {
+            WorkflowGraphRun run = load(owned.checkpoint(), callback, store, false);
+            run.acceptLease(owned.lease());
+            run.recoverActive();
+            return run;
+        } catch (RuntimeException failure) {
+            store.release(runId, owned.lease());
+            throw failure;
+        }
+    }
+
+    public void resolve(WorkflowGraphRun run, String executionId, WorkflowRecovery.Request request) {
+        run.resolve(executionId, request, activation -> route(run, run.tokenFor(executionId), run.graph().node(activation.nodeId()), activation));
+    }
+
+    public Set<String> recoverableRunIds(WorkflowCheckpointStore store) {
+        return store.recoverableRunIds(clock.millis());
+    }
+
+    private WorkflowGraphRun load(WorkflowCheckpoint saved, WorkflowMsgCallback callback, WorkflowCheckpointStore store, boolean activeView) {
+        WorkflowCheckpointCodec.validate(saved);
+        WorkflowGraph graph = prepare(JSON.parseObject(saved.definitionJson(), WorkflowDSL.class)).withDefinition(saved.definitionJson());
+        WorkflowCheckpointValidator.validate(saved, graph);
+        VariablePool variables = new VariablePool();
+        variables.restore(saved.context().variables());
+        String chatId = graph.chatId() == null || graph.chatId().isBlank() ? saved.runId() : graph.chatId();
+        WorkflowRunContext context = new WorkflowRunContext(saved.runId(), graph.flowId(), chatId, variables, callback, saved.context().sid());
+        context.setExecutionDeadline(saved.deadline(), clock);
+        WorkflowGraphRun run = new WorkflowGraphRun(graph, context, saved.limits(), saved.startedAt(), saved.deadline(), saved.breakpoints());
+        run.restore(saved, clock);
+        run.configureOwner(ownerId, clock, leaseDuration);
+        run.attach(store, false);
+        run.activeView(activeView && (saved.status() == WorkflowGraphRun.Status.RUNNING || saved.status() == WorkflowGraphRun.Status.PAUSING));
+        ownedRuns.add(run);
+        return run;
     }
 
     /**
@@ -109,6 +224,9 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
         try {
             callback.onWorkflowStart();
             runToCompletion(run);
+            if (!run.status().terminal()) {
+                return run;
+            }
             NodeRunResult result = new NodeRunResult();
             result.setOutputs(run.outputs());
             if (run.status() == WorkflowGraphRun.Status.FAILED) {
@@ -117,7 +235,9 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
             callback.onWorkflowEnd(result);
             return run;
         } finally {
-            callback.finished();
+            if (run.status().terminal()) {
+                callback.finished();
+            }
         }
     }
 
@@ -125,11 +245,12 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
      * 自旋推进直到 run 离开 RUNNING：每次 tick 若没推进（无活可干或被其他线程占用）就短暂让出。
      */
     public void runToCompletion(WorkflowGraphRun run) {
-        while (run.status() == WorkflowGraphRun.Status.RUNNING) {
+        while (!run.ownershipLost() && (run.status() == WorkflowGraphRun.Status.RUNNING || run.status() == WorkflowGraphRun.Status.PAUSING)) {
             if (!tick(run)) {
                 LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(2));
             }
-            if (Thread.currentThread().isInterrupted()) {
+            if (Thread.currentThread().isInterrupted() && (run.status() == WorkflowGraphRun.Status.RUNNING
+                    || run.status() == WorkflowGraphRun.Status.PAUSING)) {
                 run.fail(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Workflow caller interrupted"));
                 break;
             }
@@ -143,76 +264,204 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
      *         （run 已结束、没有待办令牌、已有线程在推进，或本次推进失败并把 run 置为 FAILED）
      */
     public boolean tick(WorkflowGraphRun run) {
-        // 抢推进闸门：同一 run 同时只允许一个线程推进，抢不到直接让出（不阻塞）
         if (!run.beginAdvance()) {
             return false;
         }
         String executionId = null;
         Future<NodeActivation> future = null;
         try {
-            // 1. 整个 run 的截止时间校验，超时立即失败
             checkDuration(run);
-            // 2. 取一条令牌；已消费的令牌会被跳过，队列为空说明当前没有可做的事
-            WorkflowGraphRun.Token token = run.next();
-            if (token == null) {
-                // 没有待办时判定 run 是正常结束（到达 END）还是控制流停滞
-                run.finishIfIdle(run.getContext().hasPendingExecutions(), run.getContext().physicalAttempts());
+            if (run.hasBatch()) {
+                return advanceBatch(run);
+            }
+            WorkflowRunContext context = run.getContext();
+            Prepared prepared = run.transition(() -> {
+                WorkflowGraphRun.Token token = run.next();
+                if (token == null) {
+                    run.finishIfIdle(context.hasPendingExecutions(), context.physicalAttempts());
+                    return null;
+                }
+                Node node = run.graph().node(token.targetNodeId());
+                NodeActivation activation = prepareActivation(run, token, node);
+                boolean allowed = run.beforeDispatch(activation);
+                checkDuration(run);
+                return new Prepared(token, node, activation.executionId(), allowed);
+            });
+            if (prepared == null || !prepared.allowed()) {
                 return false;
             }
-            Node node = run.graph().node(token.targetNodeId());
-            WorkflowRunContext context = run.getContext();
-            // 3. 预算校验：全局/单节点激活次数超限即失败，防止循环把执行次数打爆
-            if (context.activationCount() >= run.getLimits().maxTotalActivations()
-                    || context.activationCount(node.getId()) >= run.getLimits().maxNodeActivations()) {
-                throw new NodeCustomException(ErrorCode.WORKFLOW_BUDGET_EXCEEDED, "Node activation limit exceeded at " + node.getId());
+            executionId = prepared.executionId();
+            future = run.dispatch(workers, () -> bridge.execute(context, prepared.executionId()));
+            if (future == null) {
+                return false;
             }
-            // 4. 建执行作用域：token.id 即 activationId（重放时复用同一作用域），同时固化入参快照与输入来源
-            NodeActivation activation = bridge.prepare(context, token.id(), node);
-            executionId = activation.executionId();
-            checkDuration(run);
-            String preparedId = executionId;
-            // 5. 交给工作线程执行节点（内部含重试/单次超时控制），调用线程在此阻塞等待结果
-            future = workers.submit(() -> bridge.execute(context, preparedId));
             NodeActivation completed = future.get(remaining(run), TimeUnit.MILLISECONDS);
             checkDuration(run);
-            // 6. 按执行结果路由：正常出边发放新令牌，失败走向失败分支，END 则记录最终输出
-            route(run, token, node, completed);
-            // 7. 本步结束后若既无待办令牌、也无在跑节点、也无在途调用，即可收敛 run 的终态
-            run.finishIfIdle(context.hasPendingExecutions(), context.physicalAttempts());
+            if (context.deferredCompletion()) {
+                return commit(run, prepared, completed);
+            }
+            synchronized (context) {
+                if (run.status().terminal() || completed.status() == NodeActivation.Status.READY) {
+                    return false;
+                }
+                route(run, prepared.token(), prepared.node(), completed);
+                run.completedStep();
+                run.finishIfIdle(context.hasPendingExecutions(), context.physicalAttempts());
+            }
             return true;
+        } catch (WorkflowCheckpointException persistence) {
+            throw persistence;
         } catch (TimeoutException timeout) {
-            // 等待节点完成期间整体超时：取消节点并终止 run
             stop(run, executionId, future);
             run.fail(new NodeCustomException(ErrorCode.WORKFLOW_BUDGET_EXCEEDED, "Workflow duration exceeded"));
         } catch (InterruptedException interrupted) {
-            // 调用线程被中断（如上游取消）：取消节点，并把中断标志还原给上层
             stop(run, executionId, future);
             Thread.currentThread().interrupt();
             run.fail(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Workflow caller interrupted"));
         } catch (NodeCustomException failure) {
-            // 已带错误码的引擎内失败（超时、预算、路由错误等），直接落到 run 上
             stop(run, executionId, future);
             run.fail(failure);
         } catch (RejectedExecutionException rejected) {
-            // 线程池队列已满或已关闭，节点无法被调度
             stop(run, executionId, future);
             run.fail(new NodeCustomException(ErrorCode.WORKFLOW_EXECUTION_ERROR, "Node executor capacity exhausted"));
-        } catch (ExecutionException | CancellationException failure) {
-            // 工作线程抛异常或任务被取消，解包原始原因后转为 run 失败
-            stop(run, executionId, future);
+        } catch (CancellationException cancelled) {
+            if (!run.pausedDispatch(executionId)) {
+                stop(run, executionId, future);
+                run.fail(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Node dispatch cancelled"));
+            }
+        } catch (ExecutionException failure) {
             Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+            if (cause instanceof WorkflowCheckpointException persistence) {
+                throw persistence;
+            }
+            stop(run, executionId, future);
             run.fail(cause instanceof NodeCustomException custom ? custom
                     : new NodeCustomException(ErrorCode.WORKFLOW_EXECUTION_ERROR, cause.getMessage()));
         } catch (RuntimeException failure) {
-            // 兜底：把未预期异常也转成 run 失败，避免异常逃逸让 run 永久停在 RUNNING
             stop(run, executionId, future);
             log.error("Cannot advance workflow run {}", run.getContext().getRunId(), failure);
             run.fail(new NodeCustomException(ErrorCode.WORKFLOW_EXECUTION_ERROR, failure.getMessage()));
         } finally {
-            // 任何路径都必须释放推进闸门，否则该 run 再也无法推进
+            if (future != null && future.isCancelled() && workers instanceof ThreadPoolExecutor pool && future instanceof Runnable task) {
+                pool.remove(task);
+            }
             run.endAdvance();
         }
         return false;
+    }
+
+    private NodeActivation prepareActivation(WorkflowGraphRun run, WorkflowGraphRun.Token token, Node node) {
+        WorkflowRunContext context = run.getContext();
+        if (context.activation(token.id()) == null && (context.activationCount() >= run.getLimits().maxTotalActivations()
+                || context.activationCount(node.getId()) >= run.getLimits().maxNodeActivations())) {
+            throw new NodeCustomException(ErrorCode.WORKFLOW_BUDGET_EXCEEDED, "Node activation limit exceeded at " + node.getId());
+        }
+        return bridge.prepare(context, token.id(), node);
+    }
+
+    private boolean commit(WorkflowGraphRun run, Prepared prepared, NodeActivation completed) {
+        WorkflowRunContext context = run.getContext();
+        boolean accepted = run.transition(() -> {
+            if (run.status().terminal() || completed.status() == NodeActivation.Status.READY) {
+                return false;
+            }
+            checkDuration(run);
+            context.completeStaged(prepared.executionId());
+            NodeActivation committed = context.execution(prepared.executionId());
+            if (committed.result() == null) {
+                throw new NodeCustomException(ErrorCode.WORKFLOW_BUDGET_EXCEEDED, "Workflow duration exceeded before commit");
+            }
+            try {
+                route(run, prepared.token(), prepared.node(), committed);
+                run.completedStep(prepared.executionId());
+            } catch (NodeCustomException failure) {
+                run.routeFailed(prepared.executionId(), failure);
+            }
+            return true;
+        });
+        if (accepted) {
+            context.publishCommittedHistories();
+            context.scope(prepared.executionId()).publishTerminals();
+            run.finishIfIdle(context.hasPendingExecutions(), context.physicalAttempts());
+        }
+        return accepted;
+    }
+
+    private boolean advanceBatch(WorkflowGraphRun run) throws InterruptedException, ExecutionException, TimeoutException {
+        NodeCustomException previousFailure = run.parallelFailure();
+        if (previousFailure != null) {
+            run.fail(previousFailure);
+            return false;
+        }
+        BlockingQueue<BranchCall> completed = new LinkedBlockingQueue<>();
+        int submitted = 0;
+        boolean advanced = false;
+        try {
+            int capacity = workers instanceof ThreadPoolExecutor pool ? Math.max(1, pool.getCorePoolSize()) : 8;
+            for (var branch : run.waitingBranches().stream().limit(capacity).toList()) {
+                Prepared prepared = run.transition(() -> {
+                    if (run.status() != WorkflowGraphRun.Status.RUNNING) {
+                        return null;
+                    }
+                    checkDuration(run);
+                    var token = branch.token();
+                    Node node = run.graph().node(token.targetNodeId());
+                    NodeActivation activation = prepareActivation(run, token, node);
+                    return new Prepared(token, node, activation.executionId(), run.reserveBranch(token, activation));
+                });
+                if (prepared == null || !prepared.allowed()) {
+                    break;
+                }
+                BranchCall task = new BranchCall(prepared, completed, run.getContext());
+                if (!run.dispatchBranch(prepared.executionId(), workers, task, task)) {
+                    break;
+                }
+                submitted++;
+            }
+            for (int i = 0; i < submitted && !run.status().terminal(); i++) {
+                BranchCall task = completed.poll(remaining(run), TimeUnit.MILLISECONDS);
+                if (task == null) {
+                    throw new TimeoutException("Workflow duration exceeded while waiting for parallel branches");
+                }
+                run.branchCallFinished(task.prepared.executionId());
+                try {
+                    advanced |= commit(run, task.prepared, task.get());
+                } catch (CancellationException cancelled) {
+                    if (!run.pausedDispatch(task.prepared.executionId()) && !run.status().terminal()) {
+                        throw cancelled;
+                    }
+                }
+            }
+            NodeCustomException failure = run.parallelFailure();
+            if (failure != null) {
+                run.fail(failure);
+            }
+            return advanced;
+        } finally {
+            run.interruptBranchCalls();
+        }
+    }
+
+    private final class BranchCall extends FutureTask<NodeActivation> {
+        private final Prepared prepared;
+        private final BlockingQueue<BranchCall> completed;
+
+        private BranchCall(Prepared prepared, BlockingQueue<BranchCall> completed, WorkflowRunContext context) {
+            super(() -> bridge.execute(context, prepared.executionId()));
+            this.prepared = prepared;
+            this.completed = completed;
+        }
+
+        @Override
+        protected void done() {
+            completed.add(this);
+            if (isCancelled() && workers instanceof ThreadPoolExecutor pool) {
+                pool.remove(this);
+            }
+        }
+    }
+
+    private record Prepared(WorkflowGraphRun.Token token, Node node, String executionId, boolean allowed) {
     }
 
     // 根据节点执行结果决定后继：成功走正常出边，失败走失败分支，END 则记录最终输出
@@ -253,11 +502,17 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
 
     // 取消本次执行：先标记作用域不可再产生副作用，再中断工作线程
     private void stop(WorkflowGraphRun run, String executionId, Future<?> future) {
-        if (executionId != null) {
-            run.getContext().cancel(executionId);
-        }
-        if (future != null) {
-            future.cancel(true);
+        try {
+            if (executionId != null) {
+                run.getContext().transition(() -> {
+                    run.getContext().cancel(executionId);
+                    return null;
+                });
+            }
+        } finally {
+            if (future != null) {
+                future.cancel(true);
+            }
         }
     }
 
@@ -276,6 +531,9 @@ public final class WorkflowGraphExecutor implements AutoCloseable {
     // 关闭线程池并取消尚未开始的任务
     @Override
     public void close() {
+        heartbeats.shutdownNow();
+        ownedRuns.forEach(WorkflowGraphRun::abandon);
+        ownedRuns.clear();
         for (Runnable pending : workers.shutdownNow()) {
             if (pending instanceof Future<?> future) {
                 future.cancel(false);

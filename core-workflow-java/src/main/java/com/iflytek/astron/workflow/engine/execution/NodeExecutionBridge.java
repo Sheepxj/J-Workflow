@@ -72,11 +72,12 @@ public final class NodeExecutionBridge {
             Node node = NodeExecutionScope.copyNode(definition);
             NodeExecutor executor = executor(node);
             // 冻结激活时刻的变量快照，后续其他节点的写入不会影响本次执行
-            Map<String, Map<String, Object>> variables = run.variables();
+            WorkflowParallelState.Frame frame = run.frame(activationId);
+            Map<String, Map<String, Object>> variables = frame.variables();
             VariablePool privatePool = new VariablePool();
             privatePool.restore(variables);
             Map<String, Object> inputs = JsonSnapshot.copy(executor.prepareInputs(new NodeState(node, privatePool, run.callback())));
-            Map<String, NodeActivation.InputOrigin> origins = origins(run, node, privatePool, inputs);
+            Map<String, NodeActivation.InputOrigin> origins = origins(frame.producers(), node, privatePool, inputs);
             NodeExecutionScope scope = new NodeExecutionScope(run, node, activationId, run.nextActivation(node.getId()),
                     inputs, origins, variables, clock);
             run.register(scope);
@@ -98,7 +99,7 @@ public final class NodeExecutionBridge {
         NodeExecutionScope scope;
         synchronized (run) {
             scope = run.scope(executionId);
-            if (!run.claim(scope)) {
+            if (!run.transition(() -> run.claim(scope))) {
                 return scope.snapshot();
             }
         }
@@ -108,12 +109,14 @@ public final class NodeExecutionBridge {
             // 新式执行器走作用域的 invoke（带重试/超时/副作用门控），旧式执行器直接调用
             result = executor instanceof AbstractNodeExecutor ? executor.execute(scope.state())
                     : scope.invoke(scope.state(), null, executor::execute, (state, error) -> failure(error));
+        } catch (WorkflowCheckpointException persistence) {
+            throw persistence;
         } catch (Exception error) {
             result = scope.failedInvocation(error instanceof NodeCustomException custom ? custom
                     : new NodeCustomException(ErrorCode.NODE_RUN_ERROR, error.getMessage()));
         }
         scope.commit(result);
-        return run.execution(executionId);
+        return scope.outcome();
     }
 
     private NodeExecutor executor(Node node) {
@@ -144,7 +147,7 @@ public final class NodeExecutionBridge {
      * 记录每个入参的来源：运行入参 / 字面量 / 上游节点输出，
      * 并标记该引用当前是否真的有值（用于判断上游是否已产出该字段）。
      */
-    private Map<String, NodeActivation.InputOrigin> origins(WorkflowRunContext run, Node node, VariablePool pool,
+    private Map<String, NodeActivation.InputOrigin> origins(Map<String, String> producers, Node node, VariablePool pool,
                                                            Map<String, Object> inputs) {
         Map<String, NodeActivation.InputOrigin> origins = new LinkedHashMap<>();
         inputs.keySet().forEach(name -> origins.put(name, new NodeActivation.InputOrigin(
@@ -163,7 +166,7 @@ public final class NodeExecutionBridge {
                 String nodeId = (String) ref.get("nodeId");
                 String path = (String) ref.get("name");
                 origins.put(input.getName(), new NodeActivation.InputOrigin("NODE_OUTPUT", nodeId, path,
-                        run.lastExecution(nodeId), pool.contains(nodeId, path)));
+                        producers.get(nodeId), pool.contains(nodeId, path)));
             }
         }
         return origins;

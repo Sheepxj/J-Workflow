@@ -7,6 +7,8 @@ import com.iflytek.astron.workflow.engine.integration.model.LlmChatHistory;
 import com.iflytek.astron.workflow.engine.integration.model.LlmChatHistory.ChatItem;
 import com.iflytek.astron.workflow.engine.node.callback.WorkflowMsgCallback;
 import com.iflytek.astron.workflow.engine.util.FlowUtil;
+import com.iflytek.astron.workflow.exception.ErrorCode;
+import com.iflytek.astron.workflow.exception.NodeCustomException;
 import lombok.Getter;
 
 import java.util.LinkedHashMap;
@@ -14,9 +16,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.time.Clock;
+import java.util.function.Supplier;
 
 /**
  * 一次工作流运行（run）的状态账本：变量池、节点执行记录、激活计数、对话历史、超时窗口与事件出口。
@@ -34,7 +39,7 @@ public final class WorkflowRunContext {
     @Getter
     private final String chatId;
     @Getter
-    private final String sid = FlowUtil.genSid();
+    private final String sid;
     // 变量池：nodeId -> 节点输出；节点执行时只读快照，成功后才回写
     private final VariablePool variables = new VariablePool();
     // 节点事件/流式消息的投递出口
@@ -51,28 +56,155 @@ public final class WorkflowRunContext {
     private final Map<String, String> lastExecutions = new LinkedHashMap<>();
     // nodeId -> 该节点的 LLM 对话历史
     private final Map<String, List<ChatItem>> histories;
-    // 当前正在执行的 executionId；非空时不允许再 claim，保证一次只跑一个节点
-    private String runningExecution;
+    private final Set<String> runningExecutions = new LinkedHashSet<>();
     // 正在真实执行的调用数（含每次重试），用于判断 run 是否真的空闲
     private final AtomicInteger physicalAttempts = new AtomicInteger();
     // run 的截止时间与时钟（时钟可注入，便于测试超时）
     private volatile long executionDeadline = Long.MAX_VALUE;
     private volatile Clock executionClock = Clock.systemUTC();
+    private boolean dispatchAllowed = true;
+    private volatile boolean resultsAllowed = true;
+    private final List<WorkflowRunEvent> events = new ArrayList<>();
+    private WorkflowGraphRun owner;
+    private final Map<String, List<ChatItem>> committedHistories = new LinkedHashMap<>();
 
     // 初始变量作为「已产出的变量快照」建立；历史从该 chatId 的持久层快照拷入
     public WorkflowRunContext(String runId, String flowId, String chatId, VariablePool initialVariables,
                               WorkflowMsgCallback callback) {
+        this(runId, flowId, chatId, initialVariables, callback, FlowUtil.genSid());
+    }
+
+    WorkflowRunContext(String runId, String flowId, String chatId, VariablePool initialVariables,
+                       WorkflowMsgCallback callback, String sid) {
         this.runId = Objects.requireNonNull(runId);
         this.flowId = Objects.requireNonNull(flowId);
         this.chatId = Objects.requireNonNull(chatId);
         this.callback = Objects.requireNonNull(callback);
+        this.sid = Objects.requireNonNull(sid);
         variables.restore(initialVariables.snapshot());
         histories = new LinkedHashMap<>(LlmChatHistory.snapshot(chatId));
+    }
+
+    void attach(WorkflowGraphRun owner) {
+        this.owner = owner;
+    }
+
+    boolean deferredCompletion() {
+        return owner != null;
+    }
+
+    <T> T transition(Supplier<T> action) {
+        if (owner != null) {
+            return owner.transition(action);
+        }
+        synchronized (this) {
+            return action.get();
+        }
+    }
+
+    synchronized void storageFault() {
+        dispatchAllowed = false;
+        resultsAllowed = false;
+    }
+
+    synchronized WorkflowCheckpoint.Context checkpoint() {
+        return new WorkflowCheckpoint.Context(sid, variables(), histories(), executionOrder.stream().map(NodeExecutionScope::checkpoint).toList(),
+                Map.copyOf(activationCounts), Map.copyOf(lastExecutions), executionOrder.stream().map(NodeExecutionScope::getExecutionId)
+                        .filter(runningExecutions::contains).findFirst().orElse(null),
+                dispatchAllowed, resultsAllowed, List.copyOf(events));
+    }
+
+    synchronized Memory memory() {
+        Map<String, NodeExecutionScope.Memory> scopes = new LinkedHashMap<>();
+        executionOrder.forEach(scope -> scopes.put(scope.getExecutionId(), scope.memory()));
+        return new Memory(checkpoint(), List.copyOf(executionOrder), scopes, LlmChatHistory.copyHistories(committedHistories));
+    }
+
+    synchronized void rollback(Memory memory) {
+        executions.clear();
+        executionOrder.clear();
+        activations.clear();
+        for (NodeExecutionScope scope : memory.scopes()) {
+            scope.rollback(memory.states().get(scope.getExecutionId()));
+            executions.put(scope.getExecutionId(), scope);
+            executionOrder.add(scope);
+            activations.put(scope.getActivationId(), scope.getExecutionId());
+        }
+        restoreValues(memory.state());
+        committedHistories.clear();
+        committedHistories.putAll(LlmChatHistory.copyHistories(memory.committedHistories()));
+    }
+
+    synchronized void restore(WorkflowCheckpoint.Context saved, WorkflowGraph graph, Clock clock, int version) {
+        executions.clear();
+        executionOrder.clear();
+        activations.clear();
+        for (WorkflowCheckpoint.Activation activation : saved.executions()) {
+            NodeExecutionScope scope = NodeExecutionScope.restore(this, graph.node(activation.nodeId()), activation, clock, version);
+            executions.put(scope.getExecutionId(), scope);
+            executionOrder.add(scope);
+            activations.put(scope.getActivationId(), scope.getExecutionId());
+        }
+        restoreValues(saved);
+    }
+
+    private void restoreValues(WorkflowCheckpoint.Context saved) {
+        variables.restore(saved.variables());
+        histories.clear();
+        histories.putAll(LlmChatHistory.copyHistories(saved.histories()));
+        activationCounts.clear();
+        activationCounts.putAll(saved.activationCounts());
+        lastExecutions.clear();
+        lastExecutions.putAll(saved.lastExecutions());
+        runningExecutions.clear();
+        executionOrder.stream().filter(scope -> scope.status() == NodeActivation.Status.RUNNING)
+                .forEach(scope -> runningExecutions.add(scope.getExecutionId()));
+        dispatchAllowed = saved.dispatchAllowed();
+        resultsAllowed = saved.resultsAllowed();
+        events.clear();
+        events.addAll(saved.events());
+    }
+
+    void publishCommittedHistories() {
+        Map<String, List<ChatItem>> accepted;
+        synchronized (this) {
+            accepted = LlmChatHistory.copyHistories(committedHistories);
+            committedHistories.clear();
+        }
+        accepted.forEach((nodeId, history) -> {
+            if (owner == null || owner.ownershipValid()) {
+                LlmChatHistory.restore(chatId, nodeId, history);
+            }
+        });
+    }
+
+    synchronized void completeStaged(String executionId) {
+        NodeExecutionScope scope = scope(executionId);
+        scope.completeStaged();
+    }
+
+    record Memory(WorkflowCheckpoint.Context state, List<NodeExecutionScope> scopes,
+                  Map<String, NodeExecutionScope.Memory> states, Map<String, List<ChatItem>> committedHistories) {
     }
 
     // 返回不可变快照，调用方无法改到内部变量池
     public synchronized Map<String, Map<String, Object>> variables() {
         return variables.snapshot();
+    }
+
+    synchronized WorkflowParallelState.Frame frame(String activationId) {
+        WorkflowParallelState.Frame branch = owner == null ? null : owner.branchFrame(activationId);
+        return branch == null ? new WorkflowParallelState.Frame(variables(), lastExecutions) : branch;
+    }
+
+    synchronized void mergeBranches(Set<String> members, List<WorkflowParallelState.Branch> branches) {
+        var merged = new WorkflowParallelState.Frame(variables(), lastExecutions).without(members);
+        for (WorkflowParallelState.Branch branch : branches) {
+            merged = merged.overlay(branch.writes());
+        }
+        variables.restore(merged.variables());
+        lastExecutions.clear();
+        lastExecutions.putAll(merged.producers());
     }
 
     // 按激活顺序返回全部执行快照
@@ -116,16 +248,68 @@ public final class WorkflowRunContext {
 
     // 是否仍在 run 的时间窗口内（节点执行期间会反复检查）
     boolean executionAllowed() {
+        return resultsAllowed && withinDeadline() && (owner == null || owner.ownershipValid());
+    }
+
+    boolean withinDeadline() {
         return executionClock.millis() < executionDeadline;
+    }
+
+    long ownerEpoch() {
+        return owner == null ? 0 : owner.ownerEpoch();
+    }
+
+    synchronized void interrupted(String executionId) {
+        scope(executionId).interrupt();
+        runningExecutions.remove(executionId);
+        dispatchAllowed = false;
+    }
+
+    synchronized void allowDispatch(boolean allowed) {
+        dispatchAllowed = allowed;
+    }
+
+    synchronized boolean hasRunningExecution() {
+        return !runningExecutions.isEmpty();
+    }
+
+    synchronized void terminate() {
+        dispatchAllowed = false;
+        resultsAllowed = false;
+        executionOrder.forEach(scope -> cancel(scope.getExecutionId()));
+    }
+
+    public synchronized List<WorkflowRunEvent> events(long after, int limit) {
+        if (after < 0 || limit < 1 || limit > 1000) {
+            throw new NodeCustomException(ErrorCode.PARAM_ERROR, "Invalid event cursor or limit");
+        }
+        return events.stream().filter(event -> event.sequence() > after).limit(limit).toList();
+    }
+
+    synchronized long lastEventSequence() {
+        return events.size();
+    }
+
+    synchronized void event(WorkflowRunEvent.Type type, NodeExecutionScope scope, Map<String, Object> data) {
+        event(type, scope == null ? null : scope.getExecutionId(), scope == null ? null : scope.getActivationId(),
+                scope == null ? null : scope.node().getId(), data);
+    }
+
+    synchronized void event(WorkflowRunEvent.Type type, String executionId, String activationId, String nodeId,
+                             Map<String, Object> data) {
+        events.add(new WorkflowRunEvent(events.size() + 1L, executionClock.millis(), type, runId,
+                executionId, activationId, nodeId, data));
     }
 
     // 取消指定执行：标记作用域取消，若它正占用执行位则一并释放
     public synchronized void cancel(String executionId) {
         NodeExecutionScope scope = scope(executionId);
+        NodeActivation.Status previous = scope.status();
         scope.cancel();
-        if (executionId.equals(runningExecution)) {
-            runningExecution = null;
+        if (scope.status() != previous) {
+            event(WorkflowRunEvent.Type.NODE_CANCELLED, scope, Map.of());
         }
+        runningExecutions.remove(executionId);
     }
 
     // 按 activationId（令牌 ID）查回已存在的执行作用域，用于重放时去重
@@ -144,6 +328,7 @@ public final class WorkflowRunContext {
         executions.put(scope.getExecutionId(), scope);
         executionOrder.add(scope);
         activations.put(scope.getActivationId(), scope.getExecutionId());
+        event(WorkflowRunEvent.Type.NODE_READY, scope, Map.of());
     }
 
     synchronized NodeExecutionScope scope(String executionId) {
@@ -156,14 +341,15 @@ public final class WorkflowRunContext {
 
     // READY -> RUNNING：抢占执行位，保证同一 run 同时只有一个节点在跑
     synchronized boolean claim(NodeExecutionScope scope) {
-        if (scope.status() != NodeActivation.Status.READY) {
+        if (!dispatchAllowed || !executionAllowed() || scope.status() != NodeActivation.Status.READY) {
             return false;
         }
-        if (runningExecution != null) {
+        if (!runningExecutions.isEmpty() && (owner == null || !owner.isBranchExecution(scope.getExecutionId()))) {
             throw new IllegalStateException("Run already has an active node execution");
         }
-        runningExecution = scope.getExecutionId();
+        runningExecutions.add(scope.getExecutionId());
         scope.start();
+        event(WorkflowRunEvent.Type.NODE_RUNNING, scope, Map.of());
         return true;
     }
 
@@ -175,17 +361,38 @@ public final class WorkflowRunContext {
         if (!scope.isActive()) {
             return;
         }
+        applyComplete(scope, result, history);
+    }
+
+    synchronized void confirm(NodeExecutionScope scope, NodeRunResult result) {
+        if (scope.status() != NodeActivation.Status.INTERRUPTED) {
+            throw new NodeCustomException(ErrorCode.WORKFLOW_INVALID_RUN_STATE, "Only an interrupted execution can be confirmed");
+        }
+        applyComplete(scope, result, null);
+    }
+
+    private void applyComplete(NodeExecutionScope scope, NodeRunResult result, List<ChatItem> history) {
         NodeRunResult committed = scope.complete(result);
         if (committed.getStatus() == null || committed.getStatus().isSuccess()
                 || committed.getStatus() == NodeExecStatusEnum.ERR_CODE_MSG) {
-            variables.replaceNodeOutputs(scope.node().getId(), committed.getOutputs());
-            lastExecutions.put(scope.node().getId(), scope.getExecutionId());
+            if (owner == null || !owner.writeBranch(scope, committed.getOutputs())) {
+                variables.replaceNodeOutputs(scope.node().getId(), committed.getOutputs());
+                lastExecutions.put(scope.node().getId(), scope.getExecutionId());
+            }
         }
         if (history != null) {
             histories.put(scope.node().getId(), LlmChatHistory.copyHistory(history));
-            LlmChatHistory.restore(getChatId(), scope.node().getId(), history);
+            if (deferredCompletion()) {
+                committedHistories.put(scope.node().getId(), LlmChatHistory.copyHistory(history));
+            } else {
+                LlmChatHistory.restore(getChatId(), scope.node().getId(), history);
+            }
         }
-        runningExecution = null;
+        runningExecutions.remove(scope.getExecutionId());
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("status", scope.status().name());
+        data.put("selectedHandle", committed.getSelectedHandle());
+        event(WorkflowRunEvent.Type.NODE_COMPLETED, scope, data);
     }
 
     // 指定节点的历史快照 / 最近一次成功执行的 ID

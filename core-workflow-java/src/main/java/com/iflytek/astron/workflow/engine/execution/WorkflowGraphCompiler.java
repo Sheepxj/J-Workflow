@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Comparator;
 
 /**
  * 工作流图编译器：把编辑器产出的 {@link WorkflowDSL} 转成运行时使用的 {@link WorkflowGraph}。
@@ -43,6 +44,8 @@ public final class WorkflowGraphCompiler {
         require(definition != null && present(definition.getFlowId()), "Workflow flowId required");
         require(definition.getNodes() != null && !definition.getNodes().isEmpty(), "Workflow nodes required");
         require(definition.getEdges() != null, "Workflow edges required");
+        String flowId = definition.getFlowId();
+        String chatId = definition.getUuid();
         Map<String, Node> nodes = new LinkedHashMap<>();
         Map<String, List<WorkflowGraph.Transition>> outgoing = new LinkedHashMap<>();
         Map<String, List<String>> incoming = new LinkedHashMap<>();
@@ -112,7 +115,11 @@ public final class WorkflowGraphCompiler {
         // 8. 出边列表冻结为不可变，得到运行时只读的图定义（DSL 的 uuid 作为 chatId 传入）
         Map<String, List<WorkflowGraph.Transition>> routes = new LinkedHashMap<>();
         outgoing.forEach((nodeId, edges) -> routes.put(nodeId, List.copyOf(edges)));
-        return new WorkflowGraph(definition.getFlowId(), definition.getUuid(), startId, endId, nodes, routes);
+        List<Edge> fixedEdges = routes.values().stream().flatMap(List::stream)
+                .sorted(Comparator.comparingInt(WorkflowGraph.Transition::edgeIndex))
+                .map(edge -> new Edge(edge.source(), edge.target(), edge.handle())).toList();
+        WorkflowDSL snapshot = new WorkflowDSL(flowId, chatId, List.copyOf(nodes.values()), fixedEdges);
+        return new WorkflowGraph(flowId, chatId, startId, endId, nodes, routes, WorkflowCheckpointCodec.definitionJson(snapshot));
     }
 
     // 校验输入绑定：名字唯一、引用必须指向真实节点与字段，并检查重试配置自洽

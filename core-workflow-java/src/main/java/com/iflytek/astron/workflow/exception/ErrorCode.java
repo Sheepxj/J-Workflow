@@ -21,6 +21,15 @@ public enum ErrorCode {
     WORKFLOW_CONTROL_FLOW_STALLED(1105, "Workflow control flow stalled"),
     CONDITION_TYPE_ERROR(1106, "Condition operand type mismatch"),
     WORKFLOW_INPUT_UNAVAILABLE(1107, "Workflow input unavailable"),
+    WORKFLOW_RUN_NOT_FOUND(1108, "Workflow run not found"),
+    WORKFLOW_INVALID_RUN_STATE(1109, "Invalid workflow run state"),
+    WORKFLOW_CHECKPOINT_INVALID(1110, "Invalid workflow checkpoint"),
+    WORKFLOW_CHECKPOINT_STORAGE_ERROR(1111, "Workflow checkpoint storage error"),
+    WORKFLOW_CHECKPOINT_CONFLICT(1112, "Workflow checkpoint revision conflict"),
+    WORKFLOW_RECOVERY_NOT_SUPPORTED(1113, "Workflow checkpoint requires active-run recovery"),
+    WORKFLOW_OWNERSHIP_LOST(1114, "Workflow execution ownership lost"),
+    WORKFLOW_RECOVERY_REQUIRED(1115, "Workflow requires manual recovery"),
+    WORKFLOW_RETRY_EXHAUSTED(1116, "Workflow retry allowance exhausted"),
 
     // Parameter errors
     PARAM_ERROR(460, "Parameter validation error"),

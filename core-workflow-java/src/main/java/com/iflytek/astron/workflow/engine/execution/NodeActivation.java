@@ -19,7 +19,12 @@ import java.util.Map;
  */
 public record NodeActivation(String runId, String executionId, String activationId, String nodeId, int activationNo,
                              Status status, Map<String, Object> inputSnapshot, Map<String, InputOrigin> inputOrigins, NodeRunResult result,
-                             List<Attempt> attempts) {
+                             List<Attempt> attempts, long generation, int remainingAttempts, String idempotencyKey) {
+    public NodeActivation(String runId, String executionId, String activationId, String nodeId, int activationNo,
+                          Status status, Map<String, Object> inputSnapshot, Map<String, InputOrigin> inputOrigins,
+                          NodeRunResult result, List<Attempt> attempts) {
+        this(runId, executionId, activationId, nodeId, activationNo, status, inputSnapshot, inputOrigins, result, attempts, 0, 0, null);
+    }
     public NodeActivation {
         inputSnapshot = JsonSnapshot.copy(inputSnapshot);
         inputOrigins = Map.copyOf(inputOrigins);
@@ -35,17 +40,21 @@ public record NodeActivation(String runId, String executionId, String activation
 
     // 一次激活的生命周期状态
     public enum Status {
-        READY, RUNNING, SUCCEEDED, FAILED, CANCELLED
+        READY, RUNNING, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED
     }
 
     // 单次物理尝试的结果状态
     public enum AttemptStatus {
-        RUNNING, SUCCEEDED, FAILED, TIMED_OUT, CANCELLED
+        RUNNING, SUCCEEDED, FAILED, TIMED_OUT, CANCELLED, INTERRUPTED
     }
 
     // 一次物理尝试（重试的第 N 次）的时间线与错误信息
     public record Attempt(String attemptId, int attemptNo, AttemptStatus status, long startedAt,
-                          long deadline, long finishedAt, Integer errorCode, String error) {
+                          long deadline, long finishedAt, Integer errorCode, String error, long generation, long ownerEpoch) {
+        public Attempt(String attemptId, int attemptNo, AttemptStatus status, long startedAt, long deadline,
+                       long finishedAt, Integer errorCode, String error) {
+            this(attemptId, attemptNo, status, startedAt, deadline, finishedAt, errorCode, error, 0, 0);
+        }
     }
 
     /**

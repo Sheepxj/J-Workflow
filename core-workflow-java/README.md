@@ -1,5 +1,15 @@
 # Java Workflow 开发指南
 
+## 原 DSL 暂停与事务快照
+
+当前原 DSL 增强路径支持分支循环、串行多后继、线程并行、逐激活断点、运行控制、暂停后跨进程恢复及运行中故障接管。管理入口为 `/api/workflow/runs`，原 chat／调试入口尚未整合。
+
+默认存储为 memory。使用 JDBC 时，配置 Java 工作流库并激活 `workflow-checkpoint` profile，或通过 `WORKFLOW_CONTROL_FLOW_STORE=jdbc` 使用原 workflowDataSource。表脚本为 [workflow-control-flow.sql](src/main/resources/db/workflow-control-flow.sql)，默认不自动建表；该表与历史 V2 表分离。
+
+完整快照、确认暂停后的恢复和运行中接管分别见 [P4 验收说明](../docs/P4事务快照与跨进程恢复验收记录.md) 和 [P5 验收说明](../docs/P5运行中故障接管与幂等验收记录.md)。未知调用默认停在 RECOVERY_REQUIRED，人工处理后显式 resume。配置 `recovery.safeRetryNodes` 且有额度的节点可自动重试。
+
+在运行请求顶层设置 `"parallel": true`，为可识别的无重叠分叉启用线程并行。每轮保存独立批次、到达和分支变量，使用 JDBC 时可以在部分汇聚后暂停并跨进程继续。省略该选项时使用既有串行调度。2026-11-23 全量 391 项通过，打包成功。支持结构、真实 MySQL 恢复证据及使用方式见 [P6 验收说明](../docs/P6原DSL并行批次与汇聚恢复验收记录.md)。
+
 ## 项目结构
 
 ```

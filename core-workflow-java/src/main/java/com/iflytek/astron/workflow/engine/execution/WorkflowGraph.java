@@ -21,15 +21,31 @@ public final class WorkflowGraph {
     private final Map<String, Node> nodes;
     // 节点 ID -> 出边列表，顺序与 DSL 中的声明顺序一致
     private final Map<String, List<Transition>> outgoing;
+    private final String definitionJson;
+    private final String definitionHash;
 
     WorkflowGraph(String flowId, String chatId, String startNodeId, String endNodeId,
-                  Map<String, Node> nodes, Map<String, List<Transition>> outgoing) {
+                  Map<String, Node> nodes, Map<String, List<Transition>> outgoing, String definitionJson) {
         this.flowId = flowId;
         this.chatId = chatId;
         this.startNodeId = startNodeId;
         this.endNodeId = endNodeId;
         this.nodes = Map.copyOf(nodes);
         this.outgoing = Map.copyOf(outgoing);
+        this.definitionJson = definitionJson;
+        this.definitionHash = WorkflowCheckpointCodec.hash(definitionJson);
+    }
+
+    public String definitionJson() {
+        return definitionJson;
+    }
+
+    public String definitionHash() {
+        return definitionHash;
+    }
+
+    WorkflowGraph withDefinition(String definition) {
+        return new WorkflowGraph(flowId, chatId, startNodeId, endNodeId, nodes, outgoing, definition);
     }
 
     public String flowId() {

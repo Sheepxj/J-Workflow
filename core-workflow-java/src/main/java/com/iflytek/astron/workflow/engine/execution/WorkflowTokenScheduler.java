@@ -41,6 +41,19 @@ final class WorkflowTokenScheduler {
         return arrivals.getOrDefault(activationId, List.of());
     }
 
+    WorkflowCheckpoint.Scheduler checkpoint() {
+        Map<String, WorkflowCheckpoint.Traversal> paths = new HashMap<>();
+        traversals.forEach((id, value) -> paths.put(id, new WorkflowCheckpoint.Traversal(value.path(), value.feedback())));
+        return new WorkflowCheckpoint.Scheduler(Map.copyOf(paths), Map.copyOf(arrivals));
+    }
+
+    void restore(WorkflowCheckpoint.Scheduler saved) {
+        traversals.clear();
+        saved.traversals().forEach((id, value) -> traversals.put(id, new Traversal(List.copyOf(value.path()), value.feedback())));
+        arrivals.clear();
+        saved.arrivals().forEach((id, values) -> arrivals.put(id, List.copyOf(values)));
+    }
+
     Selection select(List<Token> pending) {
         Map<String, List<Token>> grouped = new LinkedHashMap<>();
         Set<String> unique = new HashSet<>();

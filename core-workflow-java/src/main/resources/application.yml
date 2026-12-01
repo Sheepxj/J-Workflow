@@ -120,6 +120,9 @@ logging:
 # 工作流配置
 workflow:
   version: java
+  control-flow:
+    store: ${WORKFLOW_CONTROL_FLOW_STORE:memory}
+    initialize-schema: ${WORKFLOW_CONTROL_FLOW_INITIALIZE_SCHEMA:false}
   engine:
     # 节点执行超时时间（秒）
     node-timeout: 300

@@ -5,6 +5,7 @@ import com.iflytek.astron.workflow.engine.VariablePool;
 import com.iflytek.astron.workflow.engine.constants.MsgTypeEnum;
 import com.iflytek.astron.workflow.engine.constants.NodeExecStatusEnum;
 import com.iflytek.astron.workflow.engine.constants.NodeStatusEnum;
+import com.iflytek.astron.workflow.engine.constants.NodeTypeEnum;
 import com.iflytek.astron.workflow.engine.context.EngineContextHolder;
 import com.iflytek.astron.workflow.engine.context.EngineContextHolder.EngineContext;
 import com.iflytek.astron.workflow.engine.domain.NodeRunResult;
@@ -74,23 +75,39 @@ public final class NodeExecutionScope {
     private volatile AttemptState currentAttempt;
     private NodeRunResult result;
     private List<ChatItem> history;
+    private NodeRunResult stagedResult;
+    private long generation;
+    private int additionalAttempts;
+    private final int baseAttempts;
+    private String effectKey;
 
     // root 作用域：由 NodeExecutionBridge.prepare 在一次激活时创建
     NodeExecutionScope(WorkflowRunContext run, Node node, String activationId, int activationNo,
                        Map<String, Object> inputs, Map<String, NodeActivation.InputOrigin> inputOrigins,
                        Map<String, Map<String, Object>> variables, Clock clock) {
+        this(run, node, UUID.randomUUID().toString(), activationId, activationNo, inputs, inputOrigins, variables,
+                run.history(node.getId()), clock);
+    }
+
+    private NodeExecutionScope(WorkflowRunContext run, Node node, String executionId, String activationId, int activationNo,
+                               Map<String, Object> inputs, Map<String, NodeActivation.InputOrigin> inputOrigins,
+                               Map<String, Map<String, Object>> variables, List<ChatItem> initialHistory, Clock clock) {
         this.run = run;
         this.node = node;
-        this.executionId = UUID.randomUUID().toString();
+        this.executionId = executionId;
         this.activationId = activationId;
         this.activationNo = activationNo;
         this.inputs = JsonSnapshot.copy(inputs);
         this.inputOrigins = Map.copyOf(inputOrigins);
         this.variables = variables;
-        this.initialHistory = run.history(node.getId());
+        this.initialHistory = LlmChatHistory.copyHistory(initialHistory);
         this.clock = clock;
         this.root = this;
         this.attempt = null;
+        RetryConfig retry = node.getData().getRetryConfig();
+        this.baseAttempts = retry != null && Boolean.TRUE.equals(retry.getShouldRetry())
+                ? Math.addExact(1, Math.max(0, retry.getMaxRetries() == null ? 0 : retry.getMaxRetries())) : 1;
+        this.effectKey = createIdempotencyKey();
     }
 
     // child 作用域：每次物理尝试派生一个，自身状态全部委托给 root
@@ -107,10 +124,16 @@ public final class NodeExecutionScope {
         this.clock = root.clock;
         this.root = root;
         this.attempt = attempt;
+        this.baseAttempts = root.baseAttempts;
+        this.effectKey = root.effectKey;
     }
 
     public Map<String, Object> inputs() {
         return JsonSnapshot.mutable(inputs);
+    }
+
+    public int nextAttemptNumber() {
+        return root.node.getExecutedCount().get() + 1;
     }
 
     /**
@@ -119,7 +142,7 @@ public final class NodeExecutionScope {
      */
     public boolean isActive() {
         return run.executionAllowed() && !root.cancelled.get() && root.status == Status.RUNNING && (attempt == null || attempt.status == AttemptStatus.RUNNING
-                && clock.millis() < attempt.deadline);
+                && root.currentAttempt == attempt && root.generation == attempt.generation && clock.millis() < attempt.deadline);
     }
 
     /**
@@ -136,25 +159,34 @@ public final class NodeExecutionScope {
      */
     public NodeRunResult invoke(NodeState state, RetryConfig retry, Invocation invocation,
                                 BiFunction<NodeState, NodeCustomException, NodeRunResult> failure) {
-        AttemptState current;
-        NodeExecutionScope child;
         // 先补投上一次尝试积攒的终态事件，保证事件顺序与状态变化一致
         root.publishTerminals();
-        synchronized (run) {
+        AttemptState current = run.transition(() -> {
             // 已取消或已超时：不再执行，直接返回中断结果
             if (!isActive()) {
-                return interrupted();
+                return null;
+            }
+            if (root.remainingAttempts() == 0) {
+                throw new NodeCustomException(ErrorCode.WORKFLOW_RETRY_EXHAUSTED, "Retry allowance exhausted; confirm the result or grant an explicit additional attempt");
             }
             // 本次尝试的截止时间由节点重试配置决定（未配置则不设限）
             long startedAt = clock.millis();
             long timeout = retry != null && retry.timeOutEnabled() ? retry.toMillis() : Long.MAX_VALUE;
             long deadline = timeout > Long.MAX_VALUE - startedAt ? Long.MAX_VALUE : startedAt + timeout;
-            current = new AttemptState(root.attempts.size() + 1, startedAt, deadline, initialHistory);
-            root.attempts.add(current);
-            root.currentAttempt = current;
-            child = new NodeExecutionScope(root, copyNode(node), current);
-            child.node.getExecutedCount().set(current.attemptNo);
+            AttemptState created = new AttemptState(root.attempts.size() + 1, startedAt, deadline, initialHistory);
+            created.generation = root.generation;
+            created.ownerEpoch = run.ownerEpoch();
+            root.attempts.add(created);
+            root.node.getExecutedCount().incrementAndGet();
+            root.currentAttempt = created;
+            attemptEvent(WorkflowRunEvent.Type.ATTEMPT_STARTED, created);
+            return created;
+        });
+        if (current == null) {
+            return interrupted();
         }
+        NodeExecutionScope child = new NodeExecutionScope(root, copyNode(node), current);
+        child.node.getExecutedCount().set(current.attemptNo);
         // 每次尝试都基于激活时冻结的变量快照新建私有变量池
         VariablePool privatePool = pool();
         // 回调包一层门控：本尝试失效后，节点产生的消息与历史写入都会被静默丢弃
@@ -179,6 +211,9 @@ public final class NodeExecutionScope {
                 current.accepting = false;
             }
         } catch (Exception error) {
+            if (error instanceof WorkflowCheckpointException persistence) {
+                throw persistence;
+            }
             // 超时与中断统一按超时处理，其余异常保留原始业务错误码
             timedOut = error instanceof TimeoutException || error instanceof InterruptedException;
             synchronized (run) {
@@ -189,6 +224,9 @@ public final class NodeExecutionScope {
                 Thread.currentThread().interrupt();
             }
             Throwable cause = error instanceof ExecutionException && error.getCause() != null ? error.getCause() : error;
+            if (cause instanceof WorkflowCheckpointException persistence) {
+                throw persistence;
+            }
             NodeCustomException business = timedOut ? new NodeCustomException(ErrorCode.TIMEOUT_ERROR)
                     : cause instanceof NodeCustomException custom ? custom
                     : new NodeCustomException(ErrorCode.NODE_RUN_ERROR, cause.getMessage());
@@ -198,25 +236,29 @@ public final class NodeExecutionScope {
                     () -> controlActive(current));
             returned = failure.apply(new NodeState(copyNode(node), pool(), control, child), business);
         }
-        synchronized (run) {
+        NodeRunResult outcome = returned;
+        boolean expired = timedOut;
+        return run.transition(() -> {
             // 执行期间被取消：结果作废，按中断返回
-            if (!run.executionAllowed() || root.cancelled.get() || root.status != Status.RUNNING || current.status == AttemptStatus.CANCELLED) {
+            if (!run.executionAllowed() || root.cancelled.get() || root.status != Status.RUNNING
+                    || root.currentAttempt != current || root.generation != current.generation || current.status != AttemptStatus.RUNNING) {
                 return interrupted();
             }
-            NodeRunResult fixed = JsonSnapshot.result(returned);
+            NodeRunResult fixed = JsonSnapshot.result(outcome);
             fixed.setInputs(inputs);
             if (fixed.getStatus() == null) {
                 fixed.setStatus(NodeExecStatusEnum.SUCCESS);
             }
-            current.status = timedOut ? AttemptStatus.TIMED_OUT
+            current.status = expired ? AttemptStatus.TIMED_OUT
                     : fixed.getStatus().isSuccess() ? AttemptStatus.SUCCEEDED : AttemptStatus.FAILED;
             current.finishedAt = clock.millis();
             current.errorCode = fixed.getError() == null ? null : fixed.getError().getCode();
             current.error = fixed.getError() == null ? null : fixed.getError().getMessage();
             current.control = false;
+            attemptEvent(WorkflowRunEvent.Type.ATTEMPT_COMPLETED, current);
             root.history = current.historyTouched ? LlmChatHistory.copyHistory(current.history) : null;
             return fixed;
-        }
+        });
     }
 
     // ===== 对话历史读写：供 LLM 节点维护多轮上下文，写入前校验 chatId/nodeId 归属 =====
@@ -297,6 +339,7 @@ public final class NodeExecutionScope {
             if (current.status == AttemptStatus.RUNNING) {
                 current.status = AttemptStatus.CANCELLED;
                 current.finishedAt = clock.millis();
+                attemptEvent(WorkflowRunEvent.Type.ATTEMPT_COMPLETED, current);
             }
         }
     }
@@ -334,14 +377,189 @@ public final class NodeExecutionScope {
 
     // 收尾：把结果/历史写回 run（决定是否更新变量池），再投递终态事件
     void commit(NodeRunResult returned) {
+        if (run.deferredCompletion()) {
+            synchronized (run) {
+                if (isActive()) {
+                    stagedResult = JsonSnapshot.result(returned);
+                }
+            }
+            return;
+        }
         run.complete(root, returned, history);
         publishTerminals();
+    }
+
+    void completeStaged() {
+        if (stagedResult == null) {
+            throw new IllegalStateException("Node has no staged result");
+        }
+        run.complete(this, stagedResult, history);
+        stagedResult = null;
+    }
+
+    NodeActivation outcome() {
+        synchronized (run) {
+            if (stagedResult == null) {
+                return snapshot();
+            }
+            Status completed = stagedResult.getStatus() == null || stagedResult.getStatus().isSuccess() ? Status.SUCCEEDED : Status.FAILED;
+            return new NodeActivation(run.getRunId(), executionId, activationId, node.getId(), activationNo, completed,
+                    inputs, inputOrigins, stagedResult, attempts.stream().map(AttemptState::snapshot).toList(), generation, remainingAttempts(), idempotencyKey());
+        }
+    }
+
+    WorkflowCheckpoint.Activation checkpoint() {
+        return new WorkflowCheckpoint.Activation(executionId, activationId, node.getId(), activationNo, status, inputs,
+                inputOrigins, variables, LlmChatHistory.copyHistory(initialHistory), WorkflowCheckpoint.Result.from(result),
+                attempts.stream().map(AttemptState::snapshot).toList(), node.getExecutedCount().get(), generation, additionalAttempts, effectKey);
+    }
+
+    static NodeExecutionScope restore(WorkflowRunContext run, Node definition, WorkflowCheckpoint.Activation saved, Clock clock, int version) {
+        NodeExecutionScope scope = new NodeExecutionScope(run, copyNode(definition), saved.executionId(), saved.activationId(),
+                saved.activationNo(), saved.inputs(), saved.inputOrigins(), saved.variables(), saved.initialHistory(), clock);
+        scope.status = saved.status();
+        scope.cancelled.set(saved.status() == Status.CANCELLED);
+        scope.result = saved.result() == null ? null : saved.result().toResult();
+        scope.node.getExecutedCount().set(saved.retryCount());
+        scope.generation = saved.generation();
+        scope.additionalAttempts = saved.additionalAttempts();
+        scope.effectKey = saved.idempotencyKey() != null ? saved.idempotencyKey()
+                : version == 1 ? run.getRunId() + ":" + saved.executionId() : scope.effectKey;
+        scope.applyAllowance();
+        scope.node.setStatus(saved.status() == Status.READY ? scope.node.getStatus()
+                : saved.status() == Status.RUNNING ? NodeStatusEnum.RUNNING
+                : saved.status() == Status.SUCCEEDED ? NodeStatusEnum.SUCCESS : NodeStatusEnum.ERROR);
+        for (NodeActivation.Attempt attempt : saved.attempts()) {
+            AttemptState state = new AttemptState(attempt.attemptId(), attempt.attemptNo(), attempt.startedAt(), attempt.deadline(), saved.initialHistory());
+            state.status = attempt.status();
+            state.finishedAt = attempt.finishedAt();
+            state.errorCode = attempt.errorCode();
+            state.error = attempt.error();
+            state.generation = attempt.generation();
+            state.ownerEpoch = attempt.ownerEpoch();
+            state.accepting = attempt.status() == AttemptStatus.RUNNING;
+            state.control = state.accepting;
+            scope.attempts.add(state);
+            scope.currentAttempt = state;
+        }
+        return scope;
+    }
+
+    Memory memory() {
+        return new Memory(status, result, stagedResult, cancelled.get(), history == null ? null : LlmChatHistory.copyHistory(history),
+                node.getStatus(), node.getExecutedCount().get(), generation, additionalAttempts, currentAttempt, attempts.stream().map(current -> new AttemptMemory(current, current.snapshot(),
+                current.accepting, current.control, current.historyTouched, LlmChatHistory.copyHistory(current.history), List.copyOf(current.terminals))).toList());
+    }
+
+    void rollback(Memory saved) {
+        status = saved.status();
+        result = saved.result();
+        stagedResult = saved.stagedResult();
+        cancelled.set(saved.cancelled());
+        history = saved.history();
+        node.setStatus(saved.nodeStatus());
+        node.getExecutedCount().set(saved.retryCount());
+        generation = saved.generation();
+        additionalAttempts = saved.additionalAttempts();
+        applyAllowance();
+        currentAttempt = saved.currentAttempt();
+        attempts.clear();
+        for (AttemptMemory memory : saved.attempts()) {
+            AttemptState current = memory.state();
+            current.status = memory.saved().status();
+            current.finishedAt = memory.saved().finishedAt();
+            current.errorCode = memory.saved().errorCode();
+            current.error = memory.saved().error();
+            current.accepting = memory.accepting();
+            current.control = memory.control();
+            current.historyTouched = memory.historyTouched();
+            current.history.clear();
+            current.history.addAll(LlmChatHistory.copyHistory(memory.history()));
+            current.terminals.clear();
+            current.terminals.addAll(memory.terminals());
+            attempts.add(current);
+        }
+    }
+
+    record Memory(Status status, NodeRunResult result, NodeRunResult stagedResult, boolean cancelled, List<ChatItem> history,
+                  NodeStatusEnum nodeStatus, int retryCount, long generation, int additionalAttempts,
+                  AttemptState currentAttempt, List<AttemptMemory> attempts) {
+    }
+
+    private record AttemptMemory(AttemptState state, NodeActivation.Attempt saved, boolean accepting, boolean control,
+                                 boolean historyTouched, List<ChatItem> history, List<Runnable> terminals) {
     }
 
     // 对外的不可变视图
     NodeActivation snapshot() {
         return new NodeActivation(run.getRunId(), executionId, activationId, node.getId(), activationNo, root.status,
-                inputs, inputOrigins, result, attempts.stream().map(AttemptState::snapshot).toList());
+                inputs, inputOrigins, result, attempts.stream().map(AttemptState::snapshot).toList(), generation, remainingAttempts(), idempotencyKey());
+    }
+
+    int remainingAttempts() {
+        return Math.max(0, allowedAttempts() - Math.max(node.getExecutedCount().get(), attempts.size()));
+    }
+
+    private int allowedAttempts() {
+        return Math.addExact(baseAttempts, additionalAttempts);
+    }
+
+    private void applyAllowance() {
+        RetryConfig retry = node.getData().getRetryConfig();
+        if (retry != null && Boolean.TRUE.equals(retry.getShouldRetry())) {
+            retry.setMaxRetries(allowedAttempts() - 1);
+        }
+    }
+
+    void interrupt() {
+        status = Status.INTERRUPTED;
+        stagedResult = null;
+        history = null;
+        for (AttemptState current : attempts) {
+            current.accepting = false;
+            current.control = false;
+            current.terminals.clear();
+            if (current.status == AttemptStatus.RUNNING) {
+                current.status = AttemptStatus.INTERRUPTED;
+                current.finishedAt = clock.millis();
+                attemptEvent(WorkflowRunEvent.Type.ATTEMPT_COMPLETED, current);
+            }
+        }
+        node.getExecutedCount().set(Math.max(node.getExecutedCount().get(), attempts.size()));
+    }
+
+    void retry(int extra) {
+        if (status != Status.INTERRUPTED || extra < 0 || extra > 1000) {
+            throw new NodeCustomException(ErrorCode.PARAM_ERROR, "Retry requires an interrupted activation and 0..1000 explicitly granted attempts");
+        }
+        int allowance;
+        try {
+            allowance = Math.addExact(allowedAttempts(), extra);
+        } catch (ArithmeticException invalid) {
+            throw new NodeCustomException(ErrorCode.PARAM_ERROR, "Retry allowance overflow");
+        }
+        if (allowance <= Math.max(node.getExecutedCount().get(), attempts.size())) {
+            throw new NodeCustomException(ErrorCode.WORKFLOW_RETRY_EXHAUSTED, "Use COMPLETE for a verified result or explicitly grant additionalAttempts");
+        }
+        additionalAttempts += extra;
+        applyAllowance();
+        generation++;
+        status = Status.READY;
+        cancelled.set(false);
+        currentAttempt = null;
+    }
+
+    String idempotencyKey() {
+        return root.effectKey;
+    }
+
+    private String createIdempotencyKey() {
+        String effect = node.getNodeType().name();
+        if (node.getNodeType() == NodeTypeEnum.PLUGIN) {
+            Map<String, Object> parameters = node.getData().getNodeParam();
+            effect += ":" + parameters.getOrDefault("pluginId", parameters.get("toolId")) + ":" + parameters.get("operationId");
+        }
+        return run.getRunId() + ":" + executionId + ":" + WorkflowCheckpointCodec.hash(effect).substring(0, 24);
     }
 
     static Node copyNode(Node source) {
@@ -360,20 +578,22 @@ public final class NodeExecutionScope {
 
     // 绑定 ThreadLocal 的 EngineContext（flowId/chatId/sid/幂等键），并统计在途物理调用数
     private NodeRunResult withContext(NodeState state, Invocation invocation) throws Exception {
-        if (!isActive()) {
-            return interrupted();
-        }
         EngineContext previous = EngineContextHolder.get();
         EngineContext context = new EngineContext();
         context.setFlowId(run.getFlowId());
         context.setChatId(run.getChatId());
         context.setSid(run.getSid());
         context.setCallback(state.callback());
-        context.setIdempotencyKey(run.getRunId() + ":" + executionId);
+        context.setIdempotencyKey(idempotencyKey());
         context.setNodeExecution(this);
-        EngineContextHolder.set(context);
-        run.enteredPhysicalAttempt();
+        synchronized (run) {
+            if (!isActive()) {
+                return interrupted();
+            }
+            run.enteredPhysicalAttempt();
+        }
         try {
+            EngineContextHolder.set(context);
             return invocation.call(state);
         } finally {
             run.exitedPhysicalAttempt();
@@ -398,6 +618,7 @@ public final class NodeExecutionScope {
                     current.accepting = false;
                     current.control = false;
                     current.terminals.clear();
+                    attemptEvent(WorkflowRunEvent.Type.ATTEMPT_COMPLETED, current);
                 }
             }
             NodeRunResult result = interrupted();
@@ -424,7 +645,8 @@ public final class NodeExecutionScope {
     }
 
     private boolean controlActive(AttemptState current) {
-        return run.executionAllowed() && !root.cancelled.get() && root.status == Status.RUNNING && current.control && root.currentAttempt == current;
+        return run.executionAllowed() && !root.cancelled.get() && root.status == Status.RUNNING && current.control
+                && root.currentAttempt == current && root.generation == current.generation;
     }
 
     private void controlGate(AttemptState current, Runnable action) {
@@ -455,6 +677,11 @@ public final class NodeExecutionScope {
         return result;
     }
 
+    private void attemptEvent(WorkflowRunEvent.Type type, AttemptState current) {
+        run.event(type, root, Map.of("attemptId", current.attemptId, "attemptNo", current.attemptNo,
+                "status", current.status.name()));
+    }
+
     @FunctionalInterface
     public interface Invocation {
         NodeRunResult call(NodeState state) throws Exception;
@@ -462,7 +689,7 @@ public final class NodeExecutionScope {
 
     // 一次物理尝试（重试的第 N 次）的状态与事件缓冲
     private static final class AttemptState {
-        private final String attemptId = UUID.randomUUID().toString();
+        private final String attemptId;
         private final int attemptNo;
         private final long startedAt;
         private final long deadline;
@@ -475,8 +702,15 @@ public final class NodeExecutionScope {
         private long finishedAt;
         private Integer errorCode;
         private String error;
+        private long generation;
+        private long ownerEpoch;
 
         private AttemptState(int attemptNo, long startedAt, long deadline, List<ChatItem> history) {
+            this(UUID.randomUUID().toString(), attemptNo, startedAt, deadline, history);
+        }
+
+        private AttemptState(String attemptId, int attemptNo, long startedAt, long deadline, List<ChatItem> history) {
+            this.attemptId = attemptId;
             this.attemptNo = attemptNo;
             this.startedAt = startedAt;
             this.deadline = deadline;
@@ -484,7 +718,7 @@ public final class NodeExecutionScope {
         }
 
         private NodeActivation.Attempt snapshot() {
-            return new NodeActivation.Attempt(attemptId, attemptNo, status, startedAt, deadline, finishedAt, errorCode, error);
+            return new NodeActivation.Attempt(attemptId, attemptNo, status, startedAt, deadline, finishedAt, errorCode, error, generation, ownerEpoch);
         }
     }
 }
