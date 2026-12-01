@@ -23,7 +23,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/workflow/v2/runs")
-@ConditionalOnProperty(name = "workflow.v2.enabled", havingValue = "true", matchIfMissing = true)
+@ConditionalOnProperty(name = "workflow.v2.enabled", havingValue = "true")
 public class WorkflowV2Controller {
     private final WorkflowExecutionFacade facade;
 

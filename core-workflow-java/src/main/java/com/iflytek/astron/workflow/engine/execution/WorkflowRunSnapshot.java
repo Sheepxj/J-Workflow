@@ -12,5 +12,5 @@ public record WorkflowRunSnapshot(String runId, String flowId, String chatId, Wo
                                   Map<String, List<WorkflowGraphRun.Token>> arrivals, Set<String> breakpoints,
                                   String breakpointExecutionId, int physicalAttempts, long lastEventSequence,
                                   long revision, String definitionHash, int snapshotVersion, WorkflowRecovery recovery,
-                                  WorkflowLease lease, boolean ownershipLost, WorkflowParallelState parallel) {
+                                  WorkflowLease lease, boolean ownershipLost, WorkflowParallelState parallel, String implementation) {
 }

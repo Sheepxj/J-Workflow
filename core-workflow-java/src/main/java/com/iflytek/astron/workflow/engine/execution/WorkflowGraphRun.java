@@ -672,7 +672,7 @@ public final class WorkflowGraphRun {
                     startedAt, deadline, limits, outputs, errorCode, error, context.variables(), executions,
                     List.copyOf(pending), currentToken, Map.copyOf(sources), breakpoints, breakpointExecutionId,
                     context.physicalAttempts(), context.lastEventSequence(), revision, graph.definitionHash(), WorkflowCheckpoint.FORMAT_VERSION,
-                    recovery, lease, ownershipLost, parallel);
+                    recovery, lease, ownershipLost, parallel, WorkflowCheckpoint.IMPLEMENTATION);
         }
     }
 

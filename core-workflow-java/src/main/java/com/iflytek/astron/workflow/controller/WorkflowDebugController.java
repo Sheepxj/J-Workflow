@@ -3,19 +3,15 @@ package com.iflytek.astron.workflow.controller;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.iflytek.astron.workflow.controller.vo.NodeDebugRespVo;
 import com.iflytek.astron.workflow.controller.vo.RspVo;
-import com.iflytek.astron.workflow.engine.VariablePool;
-import com.iflytek.astron.workflow.engine.WorkflowEngine;
 import com.iflytek.astron.workflow.engine.WorkflowEngineNodeDebug;
 import com.iflytek.astron.workflow.engine.domain.WorkflowDSL;
-import com.iflytek.astron.workflow.engine.node.callback.SseStreamCallback;
-import com.iflytek.astron.workflow.engine.util.SseVirtualThreadExecutor;
-import com.iflytek.astron.workflow.engine.util.WorkflowExecutor;
-import com.iflytek.astron.workflow.flow.service.WorkflowService;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -36,20 +32,12 @@ import java.util.Map;
 @RequestMapping({"/workflow/v1"})
 public class WorkflowDebugController {
 
-    private final WorkflowService workflowService;
     private final WorkflowEngineNodeDebug workflowEngineNodeDebug;
-    private final WorkflowEngine workflowEngine;
-    private final SseVirtualThreadExecutor sseVirtualThreadExecutor;
-    private final WorkflowExecutor workflowExecutor;
+    private final WorkflowChatGateway chat;
 
-    public WorkflowDebugController(WorkflowService workflowService, WorkflowEngineNodeDebug workflowEngineNodeDebug,
-                                   WorkflowEngine workflowEngine, SseVirtualThreadExecutor sseVirtualThreadExecutor,
-                                   WorkflowExecutor workflowExecutor) {
-        this.workflowService = workflowService;
+    public WorkflowDebugController(WorkflowEngineNodeDebug workflowEngineNodeDebug, WorkflowChatGateway chat) {
         this.workflowEngineNodeDebug = workflowEngineNodeDebug;
-        this.workflowEngine = workflowEngine;
-        this.sseVirtualThreadExecutor = sseVirtualThreadExecutor;
-        this.workflowExecutor = workflowExecutor;
+        this.chat = chat;
     }
 
     /**
@@ -67,28 +55,11 @@ public class WorkflowDebugController {
      * - error: Error occurred
      */
     @PostMapping(value = {"/debug/chat/completions"}, produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter executeWorkflow(@RequestBody WorkflowDebugRequest request) {
-        log.info("Workflow execution request: flowId={}, inputs={}", request.getFlowId(), request);
-
-        SseEmitter emitter = new SseEmitter(600_000L);
-        SseStreamCallback callback = new SseStreamCallback(emitter, sseVirtualThreadExecutor);
-
-        workflowExecutor.execute(callback, () -> {
-            try {
-                WorkflowDSL workflowDSL = workflowService.getWorkflowDSL(request.getFlowId());
-                workflowDSL.setUuid(request.uuid);
-
-                workflowEngine.execute(workflowDSL, new VariablePool(), request.getParameters(), callback);
-            } catch (Exception e) {
-                log.error("Workflow execution failed: {}", e.getMessage(), e);
-                callback.completeWithError(e);
-            } finally {
-                // 判断 emitter 是否已经完结，如果没有，则主动完结
-                callback.complete();
-            }
-        });
-
-        return emitter;
+    public SseEmitter executeWorkflow(@RequestBody WorkflowDebugRequest request,
+                                      @RequestHeader(name = WorkflowChatGateway.ENGINE_HEADER, required = false) String engine,
+                                      HttpServletResponse response) {
+        log.info("Workflow debug chat request: flowId={}", request.getFlowId());
+        return chat.stream(request.getFlowId(), request.getUuid(), request.getParameters(), engine, response, false);
     }
 
     /**

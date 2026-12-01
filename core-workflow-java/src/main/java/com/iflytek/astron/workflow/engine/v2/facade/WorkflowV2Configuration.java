@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnProperty(name = "workflow.v2.enabled", havingValue = "true", matchIfMissing = true)
+@ConditionalOnProperty(name = "workflow.v2.enabled", havingValue = "true")
 public class WorkflowV2Configuration {
     @Bean
     public MockTaskExecutor mockTaskExecutor() {

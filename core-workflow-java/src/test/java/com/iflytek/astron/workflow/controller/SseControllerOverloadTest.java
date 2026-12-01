@@ -13,6 +13,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
 import java.util.Map;
@@ -56,40 +57,33 @@ class SseControllerOverloadTest {
 
     @Test
     void workflowChatRejectsWith503AndStopsWriter() throws Exception {
-        WorkflowController controller = new WorkflowController(
-                mock(WorkflowService.class), mock(WorkflowEngine.class), sseExecutor, workflowExecutor);
+        WorkflowController controller = new WorkflowController(chatGateway());
         WorkflowController.WorkflowRequest request = new WorkflowController.WorkflowRequest();
         request.setFlowId("flow");
         request.setInputs(Map.of());
 
-        assertRejected(() -> controller.executeWorkflow(request));
+        assertRejected(() -> controller.executeWorkflow(request, null, new MockHttpServletResponse()));
     }
 
     @Test
     void debugChatRejectsWith503AndStopsWriter() throws Exception {
-        WorkflowDebugController controller = new WorkflowDebugController(
-                mock(WorkflowService.class),
-                mock(WorkflowEngineNodeDebug.class),
-                mock(WorkflowEngine.class),
-                sseExecutor,
-                workflowExecutor);
+        WorkflowDebugController controller = new WorkflowDebugController(mock(WorkflowEngineNodeDebug.class), chatGateway());
         WorkflowDebugController.WorkflowDebugRequest request = new WorkflowDebugController.WorkflowDebugRequest();
         request.setFlowId("flow");
         request.setParameters(Map.of());
 
-        assertRejected(() -> controller.executeWorkflow(request));
+        assertRejected(() -> controller.executeWorkflow(request, null, new MockHttpServletResponse()));
     }
 
     @Test
     void frontendChatRejectsWith503AndStopsWriter() throws Exception {
-        WorkflowFrontendController controller = new WorkflowFrontendController(
-                mock(WorkflowService.class), mock(WorkflowEngine.class), sseExecutor, workflowExecutor);
+        WorkflowFrontendController controller = new WorkflowFrontendController(chatGateway());
         WorkflowFrontendController.FrontendWorkflowRequest request =
                 new WorkflowFrontendController.FrontendWorkflowRequest();
         request.setFlowId("flow");
         request.setInputs(Map.of());
 
-        assertRejected(() -> controller.workflowChatStream(request));
+        assertRejected(() -> controller.workflowChatStream(request, null, new MockHttpServletResponse()));
     }
 
     @Test
@@ -108,6 +102,11 @@ class SseControllerOverloadTest {
         assertTrue(rejectedCallback.get().awaitTermination(2, TimeUnit.SECONDS));
         assertEquals(0, registry.get("sse.connections.active").gauge().value());
         assertEquals(0, registry.get("sse.virtual.threads").gauge().value());
+    }
+
+    private WorkflowChatGateway chatGateway() {
+        return new WorkflowChatGateway(mock(WorkflowService.class), mock(WorkflowEngine.class), null,
+                sseExecutor, workflowExecutor, "legacy");
     }
 
     @FunctionalInterface

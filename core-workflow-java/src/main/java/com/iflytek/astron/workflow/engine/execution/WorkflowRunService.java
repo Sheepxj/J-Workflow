@@ -22,11 +22,14 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -90,14 +93,7 @@ public final class WorkflowRunService implements AutoCloseable {
         if ((definition != null) == reference) {
             throw new NodeCustomException(ErrorCode.PARAM_ERROR, "Provide either the original definition or flowId");
         }
-        WorkflowDSL selected = definition;
-        if (reference) {
-            try {
-                selected = definitions.getWorkflowDSL(flowId);
-            } catch (IllegalArgumentException missing) {
-                throw new NodeCustomException(ErrorCode.FLOW_NOT_FOUND_ERROR, missing.getMessage());
-            }
-        }
+        WorkflowDSL selected = reference ? loadDefinition(flowId) : definition;
         if (chatId != null) {
             selected = new WorkflowDSL(selected.getFlowId(), chatId, selected.getNodes(), selected.getEdges());
         }
@@ -116,6 +112,26 @@ public final class WorkflowRunService implements AutoCloseable {
 
     public String start(WorkflowDSL definition, Map<String, Object> inputs, WorkflowExecutionLimits limits,
                          Set<String> breakpoints, StreamCallback observer, WorkflowRecovery.Options recovery, boolean parallel) {
+        return launch(definition, inputs, limits, breakpoints, observer, recovery, parallel).run.getContext().getRunId();
+    }
+
+    public StreamingRun startStreaming(String flowId, String chatId, Map<String, Object> inputs, StreamCallback observer) {
+        WorkflowDSL stored = loadDefinition(flowId);
+        WorkflowDSL definition = new WorkflowDSL(stored.getFlowId(), chatId, stored.getNodes(), stored.getEdges());
+        ManagedRun managed = launch(definition, inputs, null, Set.of(), observer, null, false);
+        return new StreamingRun(managed.run.getContext().getRunId(), managed.completion.minimalCompletionStage());
+    }
+
+    private WorkflowDSL loadDefinition(String flowId) {
+        try {
+            return definitions.getWorkflowDSL(flowId);
+        } catch (IllegalArgumentException missing) {
+            throw new NodeCustomException(ErrorCode.FLOW_NOT_FOUND_ERROR, missing.getMessage());
+        }
+    }
+
+    private ManagedRun launch(WorkflowDSL definition, Map<String, Object> inputs, WorkflowExecutionLimits limits,
+                              Set<String> breakpoints, StreamCallback observer, WorkflowRecovery.Options recovery, boolean parallel) {
         if (closed.get()) {
             throw new WorkflowOverloadedException(new RejectedExecutionException("Run service is closed"));
         }
@@ -131,7 +147,7 @@ public final class WorkflowRunService implements AutoCloseable {
             managed = new ManagedRun(run, callback);
             runs.put(run.getContext().getRunId(), managed);
             schedule(managed);
-            return run.getContext().getRunId();
+            return managed;
         } catch (RuntimeException failure) {
             if (managed != null) {
                 runs.remove(managed.run.getContext().getRunId(), managed);
@@ -174,6 +190,8 @@ public final class WorkflowRunService implements AutoCloseable {
         ManagedRun previous = runs.put(runId, managed);
         if (previous != null) {
             previous.callback.abort();
+            previous.completion.completeExceptionally(new NodeCustomException(ErrorCode.WORKFLOW_OWNERSHIP_LOST,
+                    "Workflow taken over. Query the run for its current status"));
         }
         if (managed.run.status() == WorkflowGraphRun.Status.RUNNING || managed.run.status() == WorkflowGraphRun.Status.PAUSING) {
             schedule(managed);
@@ -201,17 +219,24 @@ public final class WorkflowRunService implements AutoCloseable {
     }
 
     private ManagedRun find(String runId) {
-        return runs.compute(runId, (key, current) -> {
+        AtomicReference<ManagedRun> displaced = new AtomicReference<>();
+        ManagedRun found = runs.compute(runId, (key, current) -> {
             WorkflowCheckpoint saved = store.get(key);
             if (current != null && !current.run.ownershipLost()
                     && (current.driving || current.run.snapshot().revision() == saved.revision())) {
                 return current;
             }
-            if (current != null) {
-                current.callback.abort();
-            }
-            return restore(saved);
+            ManagedRun restored = restore(saved);
+            displaced.set(current);
+            return restored;
         });
+        ManagedRun previous = displaced.get();
+        if (previous != null) {
+            previous.callback.abort();
+            previous.completion.completeExceptionally(new NodeCustomException(ErrorCode.WORKFLOW_OWNERSHIP_LOST,
+                    "Workflow ownership changed. Query the run for its current status"));
+        }
+        return found;
     }
 
     private ManagedRun restore(WorkflowCheckpoint saved) {
@@ -283,6 +308,8 @@ public final class WorkflowRunService implements AutoCloseable {
                 finish(managed);
             } else if (managed.run.ownershipLost()) {
                 managed.callback.abort();
+                managed.completion.completeExceptionally(new NodeCustomException(ErrorCode.WORKFLOW_OWNERSHIP_LOST,
+                        "Workflow ownership or storage became unavailable. Query the run for its current status"));
             } else if (managed.run.canDrive() && (managed.run.status() == WorkflowGraphRun.Status.RUNNING || managed.run.status() == WorkflowGraphRun.Status.PAUSING)) {
                 schedule(managed);
             }
@@ -290,17 +317,25 @@ public final class WorkflowRunService implements AutoCloseable {
     }
 
     private void finish(ManagedRun managed) {
+        NodeRunResult result = new NodeRunResult();
+        result.setOutputs(managed.run.outputs());
+        if (managed.run.status() == WorkflowGraphRun.Status.FAILED) {
+            result.setError(new NodeCustomException(managed.run.errorCode(), managed.run.error()));
+        } else if (managed.run.status() == WorkflowGraphRun.Status.CANCELLED) {
+            result.setError(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Workflow cancelled"));
+        }
         try {
-            NodeRunResult result = new NodeRunResult();
-            result.setOutputs(managed.run.outputs());
-            if (managed.run.status() == WorkflowGraphRun.Status.FAILED) {
-                result.setError(new NodeCustomException(managed.run.errorCode(), managed.run.error()));
-            } else if (managed.run.status() == WorkflowGraphRun.Status.CANCELLED) {
-                result.setError(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Workflow cancelled"));
-            }
             managed.callback.onWorkflowEnd(result);
         } finally {
-            managed.callback.finished();
+            try {
+                managed.callback.finished();
+            } finally {
+                if (result.getError() == null) {
+                    managed.completion.complete(null);
+                } else {
+                    managed.completion.completeExceptionally(result.getError());
+                }
+            }
         }
     }
 
@@ -316,6 +351,7 @@ public final class WorkflowRunService implements AutoCloseable {
                 managed.run.cancel();
             }
             managed.callback.abort();
+            managed.completion.completeExceptionally(new NodeCustomException(ErrorCode.INTERRUPTED_ERROR, "Workflow service closed"));
         });
         drivers.shutdownNow();
     }
@@ -323,6 +359,7 @@ public final class WorkflowRunService implements AutoCloseable {
     private static final class ManagedRun {
         private final WorkflowGraphRun run;
         private final WorkflowMsgCallback callback;
+        private final CompletableFuture<Void> completion = new CompletableFuture<>();
         private boolean driving;
         private boolean finalized;
         private boolean started;
@@ -331,5 +368,8 @@ public final class WorkflowRunService implements AutoCloseable {
             this.run = run;
             this.callback = callback;
         }
+    }
+
+    public record StreamingRun(String runId, CompletionStage<Void> completion) {
     }
 }

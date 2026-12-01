@@ -25,7 +25,7 @@ class WorkflowV2ConfigurationTest {
 
     @Test
     void registersBusinessExecutorsWhenTheirIntegrationsExist() {
-        context.withInitializer(application -> {
+        context.withPropertyValues("workflow.v2.enabled=true").withInitializer(application -> {
                     application.getBeanFactory().registerSingleton("modelServiceClient", mock(ModelServiceClient.class));
                     application.getBeanFactory().registerSingleton("pluginServiceClient", mock(PluginServiceClient.class));
                 })
@@ -37,8 +37,8 @@ class WorkflowV2ConfigurationTest {
     }
 
     @Test
-    void featureSwitchDisablesNewRunServices() {
-        context.withPropertyValues("workflow.v2.enabled=false").run(application -> {
+    void historicalServicesRequireExplicitOptIn() {
+        context.run(application -> {
             assertThat(application).hasNotFailed();
             assertThat(application).doesNotHaveBean(WorkflowExecutionFacade.class);
         });
@@ -47,7 +47,7 @@ class WorkflowV2ConfigurationTest {
     @Test
     void jdbcCheckpointsUseTheWorkflowDatabaseWhenTheLinkDatabaseAlsoExists() {
         String database = "jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
-        context.withPropertyValues("workflow.v2.store=jdbc", "workflow.v2.initialize-schema=true")
+        context.withPropertyValues("workflow.v2.enabled=true", "workflow.v2.store=jdbc", "workflow.v2.initialize-schema=true")
                 .withBean("workflowDataSource", DataSource.class, () -> new DriverManagerDataSource(database, "sa", ""))
                 .withBean("linkDataSource", DataSource.class, () -> mock(DataSource.class))
                 .run(application -> {

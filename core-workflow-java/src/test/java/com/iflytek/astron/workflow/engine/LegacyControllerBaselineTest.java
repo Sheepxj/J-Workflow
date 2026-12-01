@@ -1,6 +1,7 @@
 package com.iflytek.astron.workflow.engine;
 
 import com.iflytek.astron.workflow.controller.WorkflowController;
+import com.iflytek.astron.workflow.controller.WorkflowChatGateway;
 import com.iflytek.astron.workflow.engine.domain.WorkflowDSL;
 import com.iflytek.astron.workflow.engine.metrics.WorkflowMetrics;
 import com.iflytek.astron.workflow.engine.node.callback.SseStreamCallback;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -52,7 +54,7 @@ class LegacyControllerBaselineTest {
             work.set(invocation.getArgument(1));
             return null;
         }).when(executor).execute(any(SseStreamCallback.class), any(Runnable.class));
-        controller = new WorkflowController(service, engine, streams, executor);
+        controller = new WorkflowController(new WorkflowChatGateway(service, engine, null, streams, executor, "legacy"));
     }
 
     @AfterEach
@@ -69,7 +71,7 @@ class LegacyControllerBaselineTest {
         WorkflowDSL dsl = LegacyFixtureSupport.load("sequential");
         when(service.getWorkflowDSL("flow")).thenReturn(dsl);
 
-        assertNotNull(controller.executeWorkflow(request()));
+        assertNotNull(controller.executeWorkflow(request(), null, new MockHttpServletResponse()));
         work.get().run();
 
         assertClosed();
@@ -84,7 +86,7 @@ class LegacyControllerBaselineTest {
         when(service.getWorkflowDSL("flow")).thenReturn(LegacyFixtureSupport.load("sequential"));
         doThrow(new IllegalStateException("execution failed")).when(engine).execute(any(), any(), anyMap(), any());
 
-        controller.executeWorkflow(request());
+        controller.executeWorkflow(request(), null, new MockHttpServletResponse());
         work.get().run();
 
         assertClosed();
@@ -95,7 +97,7 @@ class LegacyControllerBaselineTest {
     void loadingFailureDoesNotInvokeTheEngineAndStillClosesTheWriter() {
         when(service.getWorkflowDSL("flow")).thenThrow(new IllegalArgumentException("missing flow"));
 
-        controller.executeWorkflow(request());
+        controller.executeWorkflow(request(), null, new MockHttpServletResponse());
         work.get().run();
 
         assertClosed();
@@ -106,7 +108,7 @@ class LegacyControllerBaselineTest {
     void disconnectingTheCallbackDoesNotCancelTheQueuedLegacyWorkflow() throws Exception {
         when(service.getWorkflowDSL("flow")).thenReturn(LegacyFixtureSupport.load("sequential"));
 
-        controller.executeWorkflow(request());
+        controller.executeWorkflow(request(), null, new MockHttpServletResponse());
         callback.get().abort();
         work.get().run();
 

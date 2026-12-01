@@ -1,17 +1,15 @@
 package com.iflytek.astron.workflow.controller;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.iflytek.astron.workflow.engine.VariablePool;
-import com.iflytek.astron.workflow.engine.WorkflowEngine;
-import com.iflytek.astron.workflow.engine.domain.WorkflowDSL;
-import com.iflytek.astron.workflow.engine.node.callback.SseStreamCallback;
-import com.iflytek.astron.workflow.engine.util.SseVirtualThreadExecutor;
-import com.iflytek.astron.workflow.engine.util.WorkflowExecutor;
-import com.iflytek.astron.workflow.flow.service.WorkflowService;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.Map;
@@ -28,18 +26,10 @@ import java.util.Map;
 @RequestMapping("/api/workflow")
 public class WorkflowController {
 
-    private final WorkflowService workflowService;
-    private final WorkflowEngine workflowEngine;
-    private final SseVirtualThreadExecutor sseVirtualThreadExecutor;
-    private final WorkflowExecutor workflowExecutor;
+    private final WorkflowChatGateway chat;
 
-    public WorkflowController(WorkflowService workflowService, WorkflowEngine workflowEngine,
-                              SseVirtualThreadExecutor sseVirtualThreadExecutor,
-                              WorkflowExecutor workflowExecutor) {
-        this.workflowService = workflowService;
-        this.workflowEngine = workflowEngine;
-        this.sseVirtualThreadExecutor = sseVirtualThreadExecutor;
-        this.workflowExecutor = workflowExecutor;
+    public WorkflowController(WorkflowChatGateway chat) {
+        this.chat = chat;
     }
 
     /**
@@ -62,28 +52,11 @@ public class WorkflowController {
      * - error: Error occurred
      */
     @PostMapping(value = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter executeWorkflow(@RequestBody WorkflowRequest request) {
-        log.info("Workflow execution request: flowId={}, inputs={}", request.getFlowId(), request.getInputs());
-
-        SseEmitter emitter = new SseEmitter(600_000L);
-        SseStreamCallback callback = new SseStreamCallback(emitter, sseVirtualThreadExecutor);
-
-        workflowExecutor.execute(callback, () -> {
-            try {
-                WorkflowDSL workflowDSL = workflowService.getWorkflowDSL(request.getFlowId());
-                workflowDSL.setUuid(request.getChatId());
-
-                workflowEngine.execute(workflowDSL, new VariablePool(), request.getInputs(), callback);
-
-                callback.complete();
-
-            } catch (Exception e) {
-                log.error("Workflow execution failed: {}", e.getMessage(), e);
-                callback.completeWithError(e);
-            }
-        });
-
-        return emitter;
+    public SseEmitter executeWorkflow(@RequestBody WorkflowRequest request,
+                                      @RequestHeader(name = WorkflowChatGateway.ENGINE_HEADER, required = false) String engine,
+                                      HttpServletResponse response) {
+        log.info("Workflow execution request: flowId={}", request.getFlowId());
+        return chat.stream(request.getFlowId(), request.getChatId(), request.getInputs(), engine, response, false);
     }
 
     /**

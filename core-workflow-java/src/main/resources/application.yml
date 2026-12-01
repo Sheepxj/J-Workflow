@@ -121,6 +121,7 @@ logging:
 workflow:
   version: java
   control-flow:
+    chat-engine: ${WORKFLOW_CHAT_ENGINE:legacy}
     store: ${WORKFLOW_CONTROL_FLOW_STORE:memory}
     initialize-schema: ${WORKFLOW_CONTROL_FLOW_INITIALIZE_SCHEMA:false}
   engine:
